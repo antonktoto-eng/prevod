@@ -58,6 +58,7 @@ jobs:
         set(CMAKE_CXX_STANDARD 17)
         set(BUILD_SHARED_LIBS OFF)
         set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+        add_compile_options(-O3)
         set(GGML_NATIVE OFF)
         set(GGML_OPENMP OFF)
         set(GGML_CPU_ARM_ARCH "armv8.6-a+dotprod+i8mm+fp16")
@@ -76,6 +77,8 @@ jobs:
         EOF
         cat > app/src/main/cpp/prevod.cpp <<'EOF'
         #include <jni.h>
+        #include <algorithm>
+        #include <chrono>
         #include <string>
         #include <vector>
         #include "llama.h"
@@ -106,9 +109,12 @@ jobs:
           e->GetFloatArrayRegion(pcm, 0, a.size(), a.data());
           auto p = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
           p.language = sr ? "sr" : "ru"; p.n_threads = 6; p.no_timestamps = true; p.print_progress = false;
+          p.audio_ctx = std::min(1500, std::max(384, (int)(a.size() / 320) + 128));
+          auto t0 = std::chrono::steady_clock::now();
           std::string src, out;
           if (whisper_full(w, p, a.data(), a.size()) == 0)
             for (int i = 0; i < whisper_full_n_segments(w); i++) src += whisper_full_get_segment_text(w, i);
+          auto t1 = std::chrono::steady_clock::now();
           if (!src.empty()) {
             std::string f = sr ? "Serbian" : "Russian", fc = sr ? "sr" : "ru";
             std::string to = sr ? "Russian" : "Serbian", tc = sr ? "ru" : "sr";
@@ -136,6 +142,8 @@ jobs:
             llama_sampler_free(s);
           }
           std::string r = src.empty() ? "Не расслышал" : src + "\n\n➜ " + out;
+          auto ms = [](auto d) { return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(d).count()); };
+          r += "\n\nраспознавание " + ms(t1 - t0) + " мс, перевод " + ms(std::chrono::steady_clock::now() - t1) + " мс";
           auto res = e->NewByteArray(r.size());
           e->SetByteArrayRegion(res, 0, r.size(), (const jbyte *)r.data());
           return res;
