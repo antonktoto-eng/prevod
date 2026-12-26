@@ -9,7 +9,11 @@ jobs:
         for p in llama.cpp:525dba5653262812d0a607e9ef1d81a9c74a2fee whisper.cpp:c331e9ca30b539cb5104150cabd654b6d6cd011c; do
           n=${p%:*}; git init -q $n; git -C $n fetch -q --depth 1 https://github.com/ggml-org/$n ${p#*:}; git -C $n checkout -q FETCH_HEAD
         done
-        mkdir -p app/src/main/java/rs/prevod app/src/main/cpp
+        mkdir -p app/src/main/java/rs/prevod app/src/main/cpp app/libs app/src/main/assets
+        R=https://github.com/k2-fsa/sherpa-onnx/releases/download
+        curl -fsSL -o app/libs/sherpa.aar $R/v1.13.2/sherpa-onnx-1.13.2.aar
+        curl -fsSL $R/tts-models/vits-piper-sr_RS-serbski_institut-medium.tar.bz2 | tar xj -C app/src/main/assets
+        mv app/src/main/assets/vits-piper-* app/src/main/assets/piper
         cat > settings.gradle <<'EOF'
         pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
         dependencyResolutionManagement { repositories { google(); mavenCentral() } }
@@ -30,7 +34,7 @@ jobs:
           compileSdk 35
           ndkVersion '27.2.12479018'
           defaultConfig {
-            applicationId 'rs.prevod'; minSdk 29; targetSdk 35; versionCode 3; versionName '3'
+            applicationId 'rs.prevod'; minSdk 29; targetSdk 35; versionCode 4; versionName '4'
             ndk { abiFilters 'arm64-v8a' }
             externalNativeBuild { cmake {
               arguments '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_STL=c++_shared'
@@ -40,8 +44,10 @@ jobs:
           externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt' } }
           compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
           kotlinOptions { jvmTarget = '17' }
+          packaging { jniLibs { pickFirsts += '**/libc++_shared.so' } }
         }
         EOF
+        echo "dependencies { implementation files('libs/sherpa.aar') }" >> app/build.gradle
         cat > app/src/main/AndroidManifest.xml <<'EOF'
         <manifest xmlns:android="http://schemas.android.com/apk/res/android">
           <uses-permission android:name="android.permission.RECORD_AUDIO"/>
@@ -181,6 +187,7 @@ jobs:
         import android.speech.tts.TextToSpeech
         import android.view.WindowManager
         import android.widget.*
+        import com.k2fsa.sherpa.onnx.*
         import java.io.File
         import java.util.Locale
         import kotlin.concurrent.thread
@@ -230,7 +237,43 @@ jobs:
             requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 0)
             init()
           }
-          override fun onDestroy() { tts.shutdown(); super.onDestroy() }
+          override fun onDestroy() { stopSpeech(); tts.shutdown(); super.onDestroy() }
+          private var piper: OfflineTts? = null
+          private var track: AudioTrack? = null
+          private var speakId = 0
+          private val lock = Any()
+          private fun stopSpeech() { speakId++; tts.stop(); track?.release(); track = null }
+          private fun copyAssets(path: String) {
+            val list = assets.list(path).orEmpty()
+            val dst = File(filesDir, path)
+            if (list.isEmpty()) { dst.parentFile?.mkdirs(); assets.open(path).use { i -> dst.outputStream().use { i.copyTo(it) } } }
+            else list.forEach { copyAssets("$path/$it") }
+          }
+          private fun engine(): OfflineTts = piper ?: newEngine()
+          private fun newEngine(): OfflineTts {
+            val done = File(filesDir, "piper.ok")
+            if (!done.exists()) { copyAssets("piper"); done.createNewFile() }
+            val d = File(filesDir, "piper").path
+            val vits = OfflineTtsVitsModelConfig(model = "$d/sr_RS-serbski_institut-medium.onnx", tokens = "$d/tokens.txt", dataDir = "$d/espeak-ng-data")
+            return OfflineTts(config = OfflineTtsConfig(model = OfflineTtsModelConfig(vits = vits, numThreads = 4))).also { piper = it }
+          }
+          private fun neural(t: String, sid: Int) {
+            stopSpeech()
+            val id = speakId
+            val speed = prefs.getInt("rate", 100) / 100f
+            thread {
+              val res = runCatching { synchronized(lock) { engine().generate(t, sid, speed) } }
+              runOnUiThread {
+                if (id != speakId) return@runOnUiThread
+                val a = res.getOrNull()
+                if (a == null || a.samples.isEmpty()) { Toast.makeText(this, "Нейроголос не сработал: ${res.exceptionOrNull()?.message}", Toast.LENGTH_LONG).show(); return@runOnUiThread }
+                val format = AudioFormat.Builder().setSampleRate(a.sampleRate).setEncoding(AudioFormat.ENCODING_PCM_FLOAT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
+                track = AudioTrack.Builder().setAudioFormat(format).setTransferMode(AudioTrack.MODE_STATIC).setBufferSizeInBytes(a.samples.size * 4).build().apply {
+                  write(a.samples, 0, a.samples.size, AudioTrack.WRITE_BLOCKING); play()
+                }
+              }
+            }
+          }
           private fun paint() {
             val bg = prefs.getInt("bg", Color.rgb(20, 22, 30))
             val fg = if (Color.luminance(bg) > 0.35f) Color.BLACK else Color.WHITE
@@ -296,7 +339,11 @@ jobs:
             }
           }
           private fun speak(t: String, toRu: Boolean, force: Boolean = false) {
-            if (!ttsOk || (!force && !prefs.getBoolean("speak", true))) return
+            if (!force && !prefs.getBoolean("speak", true)) return
+            val chosen = prefs.getString("voice_sr", null)
+                    if (!toRu && chosen != null && chosen.startsWith("piper")) { neural(t, if (chosen == "piper1") 1 else 0); return }
+            stopSpeech()
+            if (!ttsOk) return
             val lang = if (toRu) "ru" else "sr"
             val list = voices(lang)
             val voice = list.firstOrNull { it.name == prefs.getString("voice_$lang", null) } ?: list.firstOrNull()
@@ -309,7 +356,7 @@ jobs:
             if (rec) { rec = false; return }
             if (!ready || busy) return
             if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != 0) { out.text = "Разрешите доступ к микрофону"; return }
-            tts.stop(); busy = true; rec = true
+            stopSpeech(); busy = true; rec = true
             val label = b.text; b.text = "■ Стоп"; out.text = "Слушаю…"
             thread {
               val a = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT, 128000)
@@ -337,19 +384,21 @@ jobs:
             fun go(sr: Boolean) {
               val q = e.text.toString().trim()
               if (q.isEmpty() || busy || !ready) return
-              tts.stop(); busy = true; out.text = "Перевожу…"
+              stopSpeech(); busy = true; out.text = "Перевожу…"
               thread { show(run(FloatArray(0), sr, q.toByteArray()), sr) }
             }
             AlertDialog.Builder(this).setTitle("Перевод текста").setView(e)
               .setPositiveButton("Русский → српски") { _, _ -> go(false) }
               .setNegativeButton("Српски → русский") { _, _ -> go(true) }.show()
-                  }
+          }
           private fun voices(lang: String) = tts.voices.orEmpty().filter { it.locale.language == lang && !it.isNetworkConnectionRequired && TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in it.features }.sortedBy { it.name }
           private fun chooseVoice(lang: String) {
             val list = voices(lang)
-            if (list.isEmpty()) { Toast.makeText(this, "Нет офлайн-голосов", Toast.LENGTH_LONG).show(); return }
-            AlertDialog.Builder(this).setTitle("Голос").setItems(Array(list.size) { "Голос ${it + 1} (${list[it].name})" }) { _, i ->
-              prefs.edit().putString("voice_$lang", list[i].name).apply()
+            val ids = (if (lang == "sr") listOf("piper0", "piper1") else listOf()) + list.map { it.name }
+            if (ids.isEmpty()) { Toast.makeText(this, "Нет офлайн-голосов", Toast.LENGTH_LONG).show(); return }
+            val names = ids.mapIndexed { i, n -> if (n.startsWith("piper")) "Нейроголос ${n.last().digitToInt() + 1}" else "Системный ${i + 1} ($n)" }
+            AlertDialog.Builder(this).setTitle("Голос").setItems(names.toTypedArray()) { _, i ->
+              prefs.edit().putString("voice_$lang", ids[i]).apply()
               speak(if (lang == "ru") "Здравствуйте, это мой голос." else "Добар дан, ово је мој глас.", lang == "ru", true)
             }.show()
           }
