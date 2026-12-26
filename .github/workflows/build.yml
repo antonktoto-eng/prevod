@@ -34,7 +34,7 @@ jobs:
           compileSdk 35
           ndkVersion '27.2.12479018'
           defaultConfig {
-            applicationId 'rs.prevod'; minSdk 29; targetSdk 35; versionCode 5; versionName '5'
+            applicationId 'rs.prevod'; minSdk 29; targetSdk 35; versionCode 6; versionName '6'
             ndk { abiFilters 'arm64-v8a' }
             externalNativeBuild { cmake {
               arguments '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_STL=c++_shared'
@@ -242,6 +242,7 @@ jobs:
             }
             box.addView(eye, LinearLayout.LayoutParams(-2, -2).apply { gravity = Gravity.END })
             showTop()
+            box.setOnApplyWindowInsetsListener { v, i -> v.setPadding(32, i.systemWindowInsetTop + 16, 32, i.systemWindowInsetBottom + 24); i }
             setContentView(box)
             paint()
             requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 0)
@@ -340,8 +341,8 @@ jobs:
             })
             listOf("ru" to "Голос: русский", "sr" to "Голос: сербский").forEach { (l, t) -> v.addView(Button(this).apply { text = t; setOnClickListener { chooseVoice(l) } }) }
             v.addView(Button(this).apply { text = "Цвет фона"; setOnClickListener { colorDialog("Цвет фона", "bg", Color.rgb(20, 22, 30)) } })
-            v.addView(Button(this).apply { text = "Цвет кнопок"; setOnClickListener { colorDialog("Цвет кнопок", "btn", Color.rgb(90, 90, 92)) } })
-                    fun model(t: String, n: Int) = v.addView(Button(this).apply { text = t; setOnClickListener { if (!busy) pick(n) } })
+                    v.addView(Button(this).apply { text = "Цвет кнопок"; setOnClickListener { colorDialog("Цвет кнопок", "btn", Color.rgb(90, 90, 92)) } })
+            fun model(t: String, n: Int) = v.addView(Button(this).apply { text = t; setOnClickListener { if (!busy) pick(n) } })
             model("Выбрать модель Whisper (.bin)", 1)
             model("Выбрать модель Gemma (.gguf)", 2)
             AlertDialog.Builder(this).setTitle("Настройки").setView(ScrollView(this).apply { addView(v) }).setPositiveButton("Готово", null).show()
@@ -413,7 +414,13 @@ jobs:
               val q = e.text.toString().trim()
               if (q.isEmpty() || busy || !ready) return
               stopSpeech(); busy = true; out.text = "Перевожу…"
-              thread { show(run(FloatArray(0), sr, q.toByteArray()), sr) }
+              thread {
+                val t0 = System.currentTimeMillis()
+                val parts = q.split(Regex("(?<=[^0-9][.!?…])\\s+(?=\\p{Lu})|\\n+")).filter { it.isNotBlank() }
+                val res = parts.map { String(run(FloatArray(0), sr, it.toByteArray())).split('\u0001') }
+                val all = q + "\u0001" + res.joinToString(" ") { it[1] } + "\u0001" + "перевод ${System.currentTimeMillis() - t0} мс"
+                show(all.toByteArray(), sr)
+              }
             }
             AlertDialog.Builder(this).setTitle("Перевод текста").setView(e)
               .setPositiveButton("Русский → српски") { _, _ -> go(false) }
