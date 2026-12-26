@@ -34,7 +34,7 @@ jobs:
           compileSdk 35
           ndkVersion '27.2.12479018'
           defaultConfig {
-            applicationId 'rs.prevod'; minSdk 29; targetSdk 35; versionCode 10; versionName '10'
+            applicationId 'rs.prevod'; minSdk 29; targetSdk 35; versionCode 11; versionName '11'
             ndk { abiFilters 'arm64-v8a' }
             externalNativeBuild { cmake {
               arguments '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_STL=c++_shared'
@@ -348,6 +348,27 @@ jobs:
             return "Модели: $state, режим «${if (accurate) "Точно" else "Быстро"}»\n" +
               "Речь: ${one(wf, "name_whisper")}\nПеревод: ${one(lf, if (accurate) "name_big" else "name_fast")}"
           }
+          private val pop: AudioTrack by lazy {
+            val rate = 44100; var phase = 0.0
+            val data = FloatArray(rate * 9 / 100) { i ->
+              val x = i / (rate * 0.09)
+              phase += 2 * Math.PI * (350 + 750 * x * x) / rate
+              (Math.sin(phase) * Math.sin(Math.PI * x) * (1 - x)).toFloat()
+            }
+            val format = AudioFormat.Builder().setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_FLOAT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
+            val use = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION).build()
+            AudioTrack.Builder().setAudioAttributes(use).setAudioFormat(format).setTransferMode(AudioTrack.MODE_STATIC).setBufferSizeInBytes(data.size * 4).build().apply {
+              write(data, 0, data.size, AudioTrack.WRITE_BLOCKING); setVolume(0.35f)
+            }
+          }
+          private fun bubble() {
+            if (!prefs.getBoolean("click", true)) return
+            runCatching { pop.stop(); pop.reloadStaticData(); pop.play() }
+          }
+          private fun sound(v: View) {
+            v.isSoundEffectsEnabled = false
+            v.setOnTouchListener { _, e -> if (e.action == MotionEvent.ACTION_DOWN) bubble(); false }
+          }
           private fun paint() {
             val bg = prefs.getInt("bg", Color.rgb(20, 22, 30))
             val fg = if (Color.luminance(bg) > 0.35f) Color.BLACK else Color.WHITE
@@ -376,6 +397,7 @@ jobs:
           }
           private fun tint(v: View, color: Int) {
             if (v is Button && v !is CompoundButton) {
+              sound(v)
               v.backgroundTintList = ColorStateList.valueOf(color)
               v.setTextColor(if (Color.luminance(color) > 0.35f) Color.BLACK else Color.WHITE)
             } else if (v is ViewGroup) for (i in 0 until v.childCount) tint(v.getChildAt(i), color)
@@ -383,7 +405,7 @@ jobs:
           private fun style(d: AlertDialog) {
             val color = prefs.getInt("btn", Color.rgb(90, 90, 92))
             listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE).forEach { n ->
-              d.getButton(n)?.apply { setBackgroundColor(color); setTextColor(if (Color.luminance(color) > 0.35f) Color.BLACK else Color.WHITE) }
+              d.getButton(n)?.apply { sound(this); setBackgroundColor(color); setTextColor(if (Color.luminance(color) > 0.35f) Color.BLACK else Color.WHITE) }
             }
           }
           private fun showTop() {
@@ -399,6 +421,7 @@ jobs:
             })
             toggle("Озвучивать перевод", "speak", true)
             toggle("Режим разработчика", "dev", false)
+            toggle("Звук кнопок", "click", true)
             listOf("ru" to "Темп, русский", "sr" to "Темп, сербский").forEach { (l, t) ->
               val start = prefs.getInt("rate_$l", prefs.getInt("rate", 100))
               val rate = TextView(this).apply { text = "$t: $start%" }
@@ -498,6 +521,7 @@ jobs:
             thread {
               val a = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT, 128000)
               val all = FloatArray(16000 * 28); var n = 0
+              Thread.sleep(120)
               a.startRecording()
               while (rec && n < all.size) { val k = a.read(all, n, minOf(1600, all.size - n), AudioRecord.READ_BLOCKING); if (k <= 0) break; n += k }
               rec = false; a.stop(); a.release()
@@ -508,6 +532,7 @@ jobs:
           private fun show(bytes: ByteArray, sr: Boolean) {
             val res = String(bytes).split('\u0001')
             var t = res[1]
+            if ('(' !in res[0]) t = t.replace(Regex("\\s*\\((?:ili|или|либо)\\s[^)]*\\)", RegexOption.IGNORE_CASE), "")
             if (!sr && res[0].contains("добрый день", true))
               t = t.replace("Добро јутро", "Добар дан").replace("добро јутро", "добар дан").replace("Dobro jutro", "Dobar dan").replace("dobro jutro", "dobar dan")
             runOnUiThread {
