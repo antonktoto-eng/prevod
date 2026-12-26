@@ -34,7 +34,7 @@ jobs:
           compileSdk 35
           ndkVersion '27.2.12479018'
           defaultConfig {
-            applicationId 'rs.prevod'; minSdk 29; targetSdk 35; versionCode 11; versionName '11'
+            applicationId 'rs.prevod'; minSdk 29; targetSdk 35; versionCode 12; versionName '12'
             ndk { abiFilters 'arm64-v8a' }
             externalNativeBuild { cmake {
               arguments '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_STL=c++_shared'
@@ -171,7 +171,13 @@ jobs:
                 if (llama_vocab_is_eog(v, id) || id == end.back()) break;
                 char buf[256];
                 int n = llama_token_to_piece(v, id, buf, sizeof buf, 0, false);
-                if (n > 0) out.append(buf, n);
+                if (n > 0) {
+                  out.append(buf, n);
+                  auto pa = e->NewByteArray(out.size());
+                  e->SetByteArrayRegion(pa, 0, out.size(), (const jbyte *)out.data());
+                  e->CallVoidMethod(self, e->GetMethodID(e->GetObjectClass(self), "partial", "([B)V"), pa);
+                  e->DeleteLocalRef(pa);
+                }
                 b = llama_batch_get_one(&id, 1);
               }
             } else out = "Слишком длинная фраза";
@@ -246,6 +252,7 @@ jobs:
             modeButton = Button(this).apply { textSize = 16f; setOnClickListener { switchMode() } }
             row.addView(modeButton, LinearLayout.LayoutParams(0, -2, 1f))
             box.addView(row)
+            button("📜 История") { if (!rec && !busy) showHistory() }.textSize = 16f
             out = TextView(this).apply { setTextIsSelectable(true); textSize = 34f; setPadding(0, 32, 0, 0) }
             info = TextView(this).apply { textSize = 15f; setPadding(0, 32, 0, 0) }
             val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(out); addView(info) }
@@ -342,7 +349,7 @@ jobs:
             return out.append(text.substring(done)).toString()
           }
           private fun status(): String {
-                    fun one(f: File, key: String) = if (!f.exists()) "не выбрана" else
+            fun one(f: File, key: String) = if (!f.exists()) "не выбрана" else
               "${prefs.getString(key, "имя неизвестно")} (${"%.2f".format(f.length() / 1e9)} ГБ)"
             val state = if (ready) "загружены" else if (busy) "идёт загрузка" else "не загружены"
             return "Модели: $state, режим «${if (accurate) "Точно" else "Быстро"}»\n" +
@@ -368,6 +375,58 @@ jobs:
           private fun sound(v: View) {
             v.isSoundEffectsEnabled = false
             v.setOnTouchListener { _, e -> if (e.action == MotionEvent.ACTION_DOWN) bubble(); false }
+          }
+          @Volatile private var prefix = ""
+          fun partial(b: ByteArray) {
+            val t = prefix + String(b)
+            runOnUiThread { if (busy) out.text = t }
+          }
+          private fun history(): org.json.JSONArray =
+            runCatching { org.json.JSONArray(File(filesDir, "history.json").readText()) }.getOrDefault(org.json.JSONArray())
+          private fun save(h: org.json.JSONArray) { File(filesDir, "history.json").writeText(h.toString()) }
+          private fun remember(src: String, res: String, sr: Boolean) {
+            val h = history()
+            h.put(org.json.JSONObject().put("src", src.trim()).put("out", res.trim()).put("sr", sr).put("time", System.currentTimeMillis()))
+            while (h.length() > 300) h.remove(0)
+            save(h)
+          }
+          private fun showHistory() {
+            val h = history()
+            val v = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 16, 32, 16) }
+            var d: AlertDialog? = null
+            if (h.length() == 0) v.addView(TextView(this).apply { text = "Пока пусто"; textSize = 18f })
+            for (i in h.length() - 1 downTo 0) {
+              val o = h.getJSONObject(i)
+              val date = java.text.SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(java.util.Date(o.getLong("time")))
+              v.addView(Button(this).apply {
+                isAllCaps = false; textSize = 16f; gravity = Gravity.START
+                text = "$date  ${if (o.getBoolean("sr")) "sr → ru" else "ru → sr"}\n${o.getString("src")}\n➜ ${o.getString("out")}"
+                setOnClickListener { d?.dismiss(); edit(i) }
+              })
+            }
+            tint(v, prefs.getInt("btn", Color.rgb(90, 90, 92)))
+            val b = AlertDialog.Builder(this).setTitle("История").setView(ScrollView(this).apply { addView(v) }).setPositiveButton("Закрыть", null)
+            if (h.length() > 0) b.setNegativeButton("Очистить всё") { _, _ ->
+              style(AlertDialog.Builder(this).setTitle("Удалить всю историю?")
+                .setPositiveButton("Удалить") { _, _ -> save(org.json.JSONArray()); showHistory() }
+                .setNegativeButton("Отмена") { _, _ -> showHistory() }.show())
+            }
+            d = b.show().also { style(it) }
+          }
+          private fun edit(i: Int) {
+            val h = history()
+            val o = h.getJSONObject(i)
+            val src = EditText(this).apply { setText(o.getString("src")) }
+            val res = EditText(this).apply { setText(o.getString("out")) }
+            val v = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 16, 48, 16) }
+            fun label(t: String) = v.addView(TextView(this).apply { text = t })
+            label("Оригинал"); v.addView(src); label("Перевод"); v.addView(res)
+            v.addView(Button(this).apply { text = "🔊 Озвучить"; setOnClickListener { speak(res.text.toString(), o.getBoolean("sr"), true) } })
+            tint(v, prefs.getInt("btn", Color.rgb(90, 90, 92)))
+            style(AlertDialog.Builder(this).setTitle("Запись").setView(ScrollView(this).apply { addView(v) })
+              .setPositiveButton("Сохранить") { _, _ -> o.put("src", src.text.toString()).put("out", res.text.toString()); save(h); showHistory() }
+              .setNegativeButton("Удалить") { _, _ -> h.remove(i); save(h); showHistory() }
+              .setNeutralButton("Назад") { _, _ -> showHistory() }.show())
           }
           private fun paint() {
             val bg = prefs.getInt("bg", Color.rgb(20, 22, 30))
@@ -404,7 +463,7 @@ jobs:
           }
           private fun style(d: AlertDialog) {
             val color = prefs.getInt("btn", Color.rgb(90, 90, 92))
-            listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE).forEach { n ->
+            listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL).forEach { n ->
               d.getButton(n)?.apply { sound(this); setBackgroundColor(color); setTextColor(if (Color.luminance(color) > 0.35f) Color.BLACK else Color.WHITE) }
             }
           }
@@ -422,6 +481,7 @@ jobs:
             toggle("Озвучивать перевод", "speak", true)
             toggle("Режим разработчика", "dev", false)
             toggle("Звук кнопок", "click", true)
+            toggle("Обрезать тишину и останавливать запись", "vad", true)
             listOf("ru" to "Темп, русский", "sr" to "Темп, сербский").forEach { (l, t) ->
               val start = prefs.getInt("rate_$l", prefs.getInt("rate", 100))
               val rate = TextView(this).apply { text = "$t: $start%" }
@@ -516,17 +576,29 @@ jobs:
             if (!ready) { if (!busy) out.text = "Сначала нажмите «Загрузить модели»"; return }
             if (busy) return
             if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != 0) { out.text = "Разрешите доступ к микрофону"; return }
-            stopSpeech(); busy = true; rec = true
+            stopSpeech(); prefix = ""; busy = true; rec = true
             val label = b.text; b.text = "■ Стоп"; out.text = "Слушаю…"
             thread {
               val a = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT, 128000)
               val all = FloatArray(16000 * 28); var n = 0
               Thread.sleep(120)
               a.startRecording()
-              while (rec && n < all.size) { val k = a.read(all, n, minOf(1600, all.size - n), AudioRecord.READ_BLOCKING); if (k <= 0) break; n += k }
+              val auto = prefs.getBoolean("vad", true)
+              var floor = 1f; var first = -1; var end = 0
+              while (rec && n < all.size) {
+                val k = a.read(all, n, minOf(1600, all.size - n), AudioRecord.READ_BLOCKING)
+                if (k <= 0) break
+                var sum = 0f
+                for (i in n until n + k) sum += all[i] * all[i]
+                val level = kotlin.math.sqrt(sum / k)
+                floor = minOf(floor, level)
+                if (level > (floor * 3f).coerceIn(0.01f, 0.04f)) { if (first < 0) first = n; end = n + k }
+                n += k
+                if (auto && first >= 0 && n - end > 16000 * 3 / 2) break
+              }
               rec = false; a.stop(); a.release()
               runOnUiThread { b.text = label; out.text = "Перевожу…" }
-              show(run(all.copyOf(maxOf(n, 17600)), sr, null), sr)
+              show(run((if (auto && first >= 0) all.copyOfRange(maxOf(0, first - 4800), minOf(n, end + 4800)) else all.copyOf(n)).let { it.copyOf(maxOf(it.size, 17600)) }, sr, null), sr)
             }
           }
           private fun show(bytes: ByteArray, sr: Boolean) {
@@ -537,7 +609,7 @@ jobs:
               t = t.replace("Добро јутро", "Добар дан").replace("добро јутро", "добар дан").replace("Dobro jutro", "Dobar dan").replace("dobro jutro", "dobar dan")
             runOnUiThread {
               busy = false; last = res[0]; out.text = t; timing = res.getOrElse(2) { "" }; paint()
-              if (last.isNotEmpty()) { lastOut = t; lastSr = sr; speak(t, sr) }
+              if (last.isNotEmpty()) { remember(last, t, sr); lastOut = t; lastSr = sr; speak(t, sr) }
             }
           }
           private fun type() {
@@ -551,7 +623,11 @@ jobs:
               thread {
                 val t0 = System.currentTimeMillis()
                 val parts = q.split(Regex("(?<=[^0-9][.!?…])\\s+(?=\\p{Lu})|\\n+")).filter { it.isNotBlank() }
-                val res = parts.map { String(run(FloatArray(0), sr, it.toByteArray())).split('\u0001') }
+                val res = mutableListOf<List<String>>()
+                for (part in parts) {
+                  prefix = res.joinToString("") { it[1] + " " }
+                  res.add(String(run(FloatArray(0), sr, part.toByteArray())).split('\u0001'))
+                }
                 val all = q + "\u0001" + res.joinToString(" ") { it[1] } + "\u0001" + "перевод ${System.currentTimeMillis() - t0} мс"
                 show(all.toByteArray(), sr)
               }
@@ -582,3 +658,4 @@ jobs:
     - run: gradle assembleDebug --stacktrace
     - uses: actions/upload-artifact@v4
       with: { name: prevod-apk, path: app/build/outputs/apk/debug/app-debug.apk }
+      
