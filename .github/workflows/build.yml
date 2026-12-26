@@ -34,7 +34,7 @@ jobs:
           compileSdk 35
           ndkVersion '27.2.12479018'
           defaultConfig {
-            applicationId 'rs.prevod'; minSdk 29; targetSdk 35; versionCode 4; versionName '4'
+            applicationId 'rs.prevod'; minSdk 29; targetSdk 35; versionCode 5; versionName '5'
             ndk { abiFilters 'arm64-v8a' }
             externalNativeBuild { cmake {
               arguments '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_STL=c++_shared'
@@ -185,8 +185,9 @@ jobs:
         import android.media.*
         import android.os.Bundle
         import android.speech.tts.TextToSpeech
-        import android.view.WindowManager
-        import android.widget.*
+                import android.widget.*
+        import android.content.res.ColorStateList
+        import android.view.*
         import com.k2fsa.sherpa.onnx.*
         import java.io.File
         import java.util.Locale
@@ -208,6 +209,8 @@ jobs:
           private var last = ""
           private var timing = ""
           private var lastOut = ""
+          private var top = listOf<View>()
+          private lateinit var eye: Button
           private var lastSr = true
           private val prefs by lazy { getSharedPreferences("s", MODE_PRIVATE) }
           private val wf by lazy { File(filesDir, "whisper.bin") }
@@ -231,7 +234,14 @@ jobs:
             out = TextView(this).apply { setTextIsSelectable(true); textSize = 34f; setPadding(0, 32, 0, 0) }
             info = TextView(this).apply { textSize = 15f; setPadding(0, 32, 0, 0) }
             val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(out); addView(info) }
-            box.addView(ScrollView(this).apply { addView(col) })
+            top = (0 until box.childCount).map { box.getChildAt(it) }
+            box.addView(ScrollView(this).apply { addView(col) }, LinearLayout.LayoutParams(-1, 0, 1f))
+            eye = Button(this).apply {
+              textSize = 12f; alpha = 0.45f
+              setOnClickListener { if (!rec) { prefs.edit().putBoolean("hide", !prefs.getBoolean("hide", false)).apply(); showTop() } }
+            }
+            box.addView(eye, LinearLayout.LayoutParams(-2, -2).apply { gravity = Gravity.END })
+            showTop()
             setContentView(box)
             paint()
             requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 0)
@@ -278,7 +288,37 @@ jobs:
             val bg = prefs.getInt("bg", Color.rgb(20, 22, 30))
             val fg = if (Color.luminance(bg) > 0.35f) Color.BLACK else Color.WHITE
             box.setBackgroundColor(bg); out.setTextColor(fg); info.setTextColor(fg)
+            tint(box, prefs.getInt("btn", Color.rgb(90, 90, 92)))
             info.text = if (prefs.getBoolean("dev", false)) "$last\n$timing" else ""
+          }
+          private fun colorDialog(title: String, key: String, def: Int) {
+            val v = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 24, 48, 24) }
+            val c = prefs.getInt(key, def)
+            val preview = TextView(this).apply { setHeight(80); setBackgroundColor(c) }
+            val bars = listOf(Color.red(c), Color.green(c), Color.blue(c)).map { x -> SeekBar(this).apply { max = 255; progress = x; setPadding(32, 32, 32, 32) } }
+            val change = object : SeekBar.OnSeekBarChangeListener {
+              override fun onProgressChanged(b: SeekBar, p: Int, user: Boolean) {
+                val n = Color.rgb(bars[0].progress, bars[1].progress, bars[2].progress)
+                preview.setBackgroundColor(n); prefs.edit().putInt(key, n).apply(); paint()
+              }
+              override fun onStartTrackingTouch(b: SeekBar) {}
+              override fun onStopTrackingTouch(b: SeekBar) {}
+            }
+            v.addView(TextView(this).apply { text = "Красный, зелёный, синий" })
+            bars.forEach { it.setOnSeekBarChangeListener(change); v.addView(it) }
+            v.addView(preview)
+            AlertDialog.Builder(this).setTitle(title).setView(v).setPositiveButton("Готово", null).show()
+          }
+          private fun tint(v: View, color: Int) {
+            if (v is Button) {
+              v.backgroundTintList = ColorStateList.valueOf(color)
+              v.setTextColor(if (Color.luminance(color) > 0.35f) Color.BLACK else Color.WHITE)
+            } else if (v is ViewGroup) for (i in 0 until v.childCount) tint(v.getChildAt(i), color)
+          }
+          private fun showTop() {
+            val hide = prefs.getBoolean("hide", false)
+            top.forEach { it.visibility = if (hide) View.GONE else View.VISIBLE }
+            eye.text = if (hide) "▼ кнопки" else "▲ скрыть"
           }
           private fun settings() {
             val v = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 24, 48, 24) }
@@ -299,21 +339,9 @@ jobs:
               })
             })
             listOf("ru" to "Голос: русский", "sr" to "Голос: сербский").forEach { (l, t) -> v.addView(Button(this).apply { text = t; setOnClickListener { chooseVoice(l) } }) }
-            v.addView(TextView(this).apply { text = "Цвет фона (красный, зелёный, синий)" })
-            val c = prefs.getInt("bg", Color.rgb(20, 22, 30))
-            val preview = TextView(this).apply { setHeight(80); setBackgroundColor(c) }
-            val bars = listOf(Color.red(c), Color.green(c), Color.blue(c)).map { x -> SeekBar(this).apply { max = 255; progress = x; setPadding(32, 24, 32, 24) } }
-            val change = object : SeekBar.OnSeekBarChangeListener {
-              override fun onProgressChanged(b: SeekBar, p: Int, user: Boolean) {
-                val n = Color.rgb(bars[0].progress, bars[1].progress, bars[2].progress)
-                preview.setBackgroundColor(n); prefs.edit().putInt("bg", n).apply(); paint()
-              }
-              override fun onStartTrackingTouch(b: SeekBar) {}
-              override fun onStopTrackingTouch(b: SeekBar) {}
-            }
-            bars.forEach { it.setOnSeekBarChangeListener(change); v.addView(it) }
-            v.addView(preview)
-            fun model(t: String, n: Int) = v.addView(Button(this).apply { text = t; setOnClickListener { if (!busy) pick(n) } })
+            v.addView(Button(this).apply { text = "Цвет фона"; setOnClickListener { colorDialog("Цвет фона", "bg", Color.rgb(20, 22, 30)) } })
+            v.addView(Button(this).apply { text = "Цвет кнопок"; setOnClickListener { colorDialog("Цвет кнопок", "btn", Color.rgb(90, 90, 92)) } })
+                    fun model(t: String, n: Int) = v.addView(Button(this).apply { text = t; setOnClickListener { if (!busy) pick(n) } })
             model("Выбрать модель Whisper (.bin)", 1)
             model("Выбрать модель Gemma (.gguf)", 2)
             AlertDialog.Builder(this).setTitle("Настройки").setView(ScrollView(this).apply { addView(v) }).setPositiveButton("Готово", null).show()
@@ -341,7 +369,7 @@ jobs:
           private fun speak(t: String, toRu: Boolean, force: Boolean = false) {
             if (!force && !prefs.getBoolean("speak", true)) return
             val chosen = prefs.getString("voice_sr", null)
-                    if (!toRu && chosen != null && chosen.startsWith("piper")) { neural(t, if (chosen == "piper1") 1 else 0); return }
+            if (!toRu && chosen != null && chosen.startsWith("piper")) { neural(t, if (chosen == "piper1") 1 else 0); return }
             stopSpeech()
             if (!ttsOk) return
             val lang = if (toRu) "ru" else "sr"
