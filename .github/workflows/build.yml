@@ -34,7 +34,7 @@ jobs:
           compileSdk 35
           ndkVersion '27.2.12479018'
           defaultConfig {
-            applicationId 'rs.prevod'; minSdk 29; targetSdk 35; versionCode 13; versionName '13'
+            applicationId 'rs.prevod'; minSdk 29; targetSdk 35; versionCode 14; versionName '14'
             ndk { abiFilters 'arm64-v8a' }
             externalNativeBuild { cmake {
               arguments '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_STL=c++_shared'
@@ -428,6 +428,19 @@ jobs:
               .setNegativeButton("Удалить") { _, _ -> h.remove(i); save(h); showHistory() }
               .setNeutralButton("Назад") { _, _ -> showHistory() }.show())
           }
+          private fun greenSwitch(w: Switch) {
+            val dp = resources.displayMetrics.density
+            fun shape(color: Int, width: Int, height: Int) = android.graphics.drawable.GradientDrawable().apply {
+              setColor(color); cornerRadius = 100 * dp; setSize((width * dp).toInt(), (height * dp).toInt())
+            }
+            w.trackDrawable = android.graphics.drawable.StateListDrawable().apply {
+              addState(intArrayOf(android.R.attr.state_checked), shape(Color.rgb(46, 175, 80), 52, 28))
+              addState(intArrayOf(), shape(Color.rgb(150, 150, 150), 52, 28))
+            }
+            w.thumbDrawable = android.graphics.drawable.InsetDrawable(shape(Color.WHITE, 22, 22), (3 * dp).toInt())
+            w.thumbTintList = null; w.trackTintList = null
+            w.switchMinWidth = (52 * dp).toInt(); w.showText = false
+          }
           private fun paint() {
             val bg = prefs.getInt("bg", Color.rgb(20, 22, 30))
             val fg = if (Color.luminance(bg) > 0.35f) Color.BLACK else Color.WHITE
@@ -475,7 +488,7 @@ jobs:
           private fun settings() {
             val v = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 24, 48, 24) }
             fun toggle(t: String, key: String, def: Boolean) = v.addView(Switch(this).apply {
-              text = t; textSize = 18f; isChecked = prefs.getBoolean(key, def); setPadding(0, 16, 0, 16)
+              text = t; textSize = 18f; greenSwitch(this); isChecked = prefs.getBoolean(key, def); setPadding(0, 16, 0, 16)
               setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(key, on).apply(); paint() }
             })
             toggle("Озвучивать перевод", "speak", true)
