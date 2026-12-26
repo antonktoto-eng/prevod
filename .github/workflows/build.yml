@@ -34,7 +34,7 @@ jobs:
           compileSdk 35
           ndkVersion '27.2.12479018'
           defaultConfig {
-            applicationId 'rs.prevod'; minSdk 29; targetSdk 35; versionCode 6; versionName '6'
+            applicationId 'rs.prevod'; minSdk 29; targetSdk 35; versionCode 10; versionName '10'
             ndk { abiFilters 'arm64-v8a' }
             externalNativeBuild { cmake {
               arguments '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_STL=c++_shared'
@@ -125,7 +125,7 @@ jobs:
           e->ReleaseStringUTFChars(a, wp); e->ReleaseStringUTFChars(b, lp);
           return w && c;
         }
-        extern "C" JNIEXPORT jbyteArray JNICALL Java_rs_prevod_Main_run(JNIEnv *e, jobject, jfloatArray pcm, jboolean sr, jbyteArray text) {
+        extern "C" JNIEXPORT jbyteArray JNICALL Java_rs_prevod_Main_run(JNIEnv *e, jobject self, jfloatArray pcm, jboolean sr, jbyteArray text) {
           std::vector<float> a(e->GetArrayLength(pcm));
           e->GetFloatArrayRegion(pcm, 0, a.size(), a.data());
           auto p = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
@@ -143,6 +143,14 @@ jobs:
               last = key;
             }
           auto t1 = std::chrono::steady_clock::now();
+          if (sr && !src.empty()) {
+            auto in = e->NewByteArray(src.size());
+            e->SetByteArrayRegion(in, 0, src.size(), (const jbyte *)src.data());
+            auto mid = e->GetMethodID(e->GetObjectClass(self), "fix", "([B)[B");
+            auto res = (jbyteArray)e->CallObjectMethod(self, mid, in);
+            src.resize(e->GetArrayLength(res));
+            e->GetByteArrayRegion(res, 0, src.size(), (jbyte *)&src[0]);
+          }
           if (!src.empty()) {
             std::string f = sr ? "Serbian" : "Russian", fc = sr ? "sr" : "ru";
             std::string to = sr ? "Russian" : "Serbian", tc = sr ? "ru" : "sr";
@@ -214,7 +222,11 @@ jobs:
           private var lastSr = true
           private val prefs by lazy { getSharedPreferences("s", MODE_PRIVATE) }
           private val wf by lazy { File(filesDir, "whisper.bin") }
-          private val lf by lazy { File(filesDir, "gemma.gguf") }
+          private val accurate get() = prefs.getBoolean("big", false)
+          private val lf get() = File(filesDir, if (accurate) "gemma_big.gguf" else "gemma.gguf")
+          private lateinit var modeButton: Button
+          private lateinit var loadButton: Button
+          private var settingsView: View? = null
         
           override fun onCreate(s: Bundle?) {
             super.onCreate(s)
@@ -223,6 +235,7 @@ jobs:
             tts = TextToSpeech(this) { ttsOk = it == TextToSpeech.SUCCESS }
             box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 120, 32, 64) }
             fun button(t: String, f: (Button) -> Unit) = Button(this).apply { text = t; textSize = 22f; setOnClickListener { f(this) }; box.addView(this) }
+            loadButton = button("⏻ Загрузить модели") { if (!busy && !rec) { if (ready) unload() else init() } }
             button("⚙ Настройки") { settings() }.textSize = 16f
             buttons += button("Говорим по-сербски") { talk(it, true) }
             buttons += button("Говорю по-русски") { talk(it, false) }
@@ -230,6 +243,8 @@ jobs:
             fun small(t: String, f: () -> Unit) = row.addView(Button(this).apply { text = t; textSize = 16f; setOnClickListener { f() } }, LinearLayout.LayoutParams(0, -2, 1f))
             small("🔊 Повторить") { if (lastOut.isNotEmpty() && !rec && !busy) speak(lastOut, lastSr, true) }
             small("⌨ Текстом") { type() }
+            modeButton = Button(this).apply { textSize = 16f; setOnClickListener { switchMode() } }
+            row.addView(modeButton, LinearLayout.LayoutParams(0, -2, 1f))
             box.addView(row)
             out = TextView(this).apply { setTextIsSelectable(true); textSize = 34f; setPadding(0, 32, 0, 0) }
             info = TextView(this).apply { textSize = 15f; setPadding(0, 32, 0, 0) }
@@ -246,7 +261,7 @@ jobs:
             setContentView(box)
             paint()
             requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 0)
-            init()
+            idle()
           }
           override fun onDestroy() { stopSpeech(); tts.shutdown(); super.onDestroy() }
           private var piper: OfflineTts? = null
@@ -271,7 +286,7 @@ jobs:
           private fun neural(t: String, sid: Int) {
             stopSpeech()
             val id = speakId
-            val speed = prefs.getInt("rate", 100) / 100f
+            val speed = prefs.getInt("rate_sr", prefs.getInt("rate", 100)) / 100f
             thread {
               val res = runCatching { synchronized(lock) { engine().generate(t, sid, speed) } }
               runOnUiThread {
@@ -285,12 +300,61 @@ jobs:
               }
             }
           }
+          fun fix(b: ByteArray): ByteArray = digits(String(b)).toByteArray()
+          private fun digits(text: String): String {
+            val cyr = "абвгдђежзијклљмнњопрстћуфхцчџш"
+            val lat = "a b v g d đ e ž z i j k l lj m n nj o p r s t ć u f h c č dž š".split(" ")
+            val nums = HashMap<String, Long>()
+            fun add(v: Long, w: String) = w.split(" ").forEach { nums[it] = v }
+            "jedan dva tri četiri pet šest sedam osam devet deset jedanaest dvanaest trinaest četrnaest petnaest šesnaest sedamnaest osamnaest devetnaest".split(" ").forEachIndexed { i, w -> add(i + 1L, w) }
+            add(1, "jedna jedno jednu"); add(2, "dve dvije")
+            "dvadeset trideset četrdeset pedeset šezdeset sedamdeset osamdeset devedeset".split(" ").forEachIndexed { i, w -> add((i + 2) * 10L, w) }
+            add(100, "sto stotinu"); add(200, "dvesta dvesto dvjesto dvjesta"); add(300, "trista tristo")
+            "četiri pet šest sedam osam devet".split(" ").forEachIndexed { i, w -> add((i + 4) * 100L, "${w}sto ${w}sta") }
+            add(600, "šesto šesta šeststo"); add(1000, "hiljada hiljadu hiljade tisuća tisuću tisuće"); add(1000000, "milion miliona milijun milijuna")
+            fun key(w: String) = w.lowercase().map { c -> val i = cyr.indexOf(c); if (i < 0) c.toString() else lat[i] }.joinToString("")
+            val words = Regex("\\p{L}+").findAll(text).toList()
+            val out = StringBuilder(); var done = 0; var i = 0
+            while (i < words.size) {
+              var total = 0L; var group = 0L; var rank = 1000L; var scale = Long.MAX_VALUE; var count = 0; var end = i; var j = i
+              while (j < words.size) {
+                if (j > i && text.substring(words[j - 1].range.last + 1, words[j].range.first).isNotBlank()) break
+                val k = key(words[j].value)
+                if (k == "i" && count > 0) { j++; continue }
+                val v = nums[k] ?: break
+                if (v >= 1000) {
+                  if (v >= scale) break
+                  total += maxOf(group, 1L) * v; group = 0; rank = 1000; scale = v
+                } else {
+                  val r = if (v >= 100) 100L else if (v >= 20) 10L else 1L
+                  if (rank <= (if (v >= 10) maxOf(r, 10L) else 1L)) break
+                  group += v; rank = r
+                }
+                count++; end = j; j++
+              }
+              val value = total + group
+              val single = if (count == 1) key(words[i].value) else ""
+              if (count > 0 && value >= 10 && single !in listOf("sto", "šesto", "šesta")) {
+                out.append(text, done, words[i].range.first).append(value); done = words[end].range.last + 1
+              }
+              i = if (count > 0) end + 1 else i + 1
+            }
+            return out.append(text.substring(done)).toString()
+          }
+          private fun status(): String {
+                    fun one(f: File, key: String) = if (!f.exists()) "не выбрана" else
+              "${prefs.getString(key, "имя неизвестно")} (${"%.2f".format(f.length() / 1e9)} ГБ)"
+            val state = if (ready) "загружены" else if (busy) "идёт загрузка" else "не загружены"
+            return "Модели: $state, режим «${if (accurate) "Точно" else "Быстро"}»\n" +
+              "Речь: ${one(wf, "name_whisper")}\nПеревод: ${one(lf, if (accurate) "name_big" else "name_fast")}"
+          }
           private fun paint() {
             val bg = prefs.getInt("bg", Color.rgb(20, 22, 30))
             val fg = if (Color.luminance(bg) > 0.35f) Color.BLACK else Color.WHITE
             box.setBackgroundColor(bg); out.setTextColor(fg); info.setTextColor(fg)
             tint(box, prefs.getInt("btn", Color.rgb(90, 90, 92)))
-            info.text = if (prefs.getBoolean("dev", false)) "$last\n$timing" else ""
+            settingsView?.let { tint(it, prefs.getInt("btn", Color.rgb(90, 90, 92))) }
+            info.text = if (prefs.getBoolean("dev", false)) "${status()}\n\n$last\n$timing" else ""
           }
           private fun colorDialog(title: String, key: String, def: Int) {
             val v = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 24, 48, 24) }
@@ -308,13 +372,19 @@ jobs:
             v.addView(TextView(this).apply { text = "Красный, зелёный, синий" })
             bars.forEach { it.setOnSeekBarChangeListener(change); v.addView(it) }
             v.addView(preview)
-            AlertDialog.Builder(this).setTitle(title).setView(v).setPositiveButton("Готово", null).show()
+            style(AlertDialog.Builder(this).setTitle(title).setView(v).setPositiveButton("Готово", null).show())
           }
           private fun tint(v: View, color: Int) {
-            if (v is Button) {
+            if (v is Button && v !is CompoundButton) {
               v.backgroundTintList = ColorStateList.valueOf(color)
               v.setTextColor(if (Color.luminance(color) > 0.35f) Color.BLACK else Color.WHITE)
             } else if (v is ViewGroup) for (i in 0 until v.childCount) tint(v.getChildAt(i), color)
+          }
+          private fun style(d: AlertDialog) {
+            val color = prefs.getInt("btn", Color.rgb(90, 90, 92))
+            listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE).forEach { n ->
+              d.getButton(n)?.apply { setBackgroundColor(color); setTextColor(if (Color.luminance(color) > 0.35f) Color.BLACK else Color.WHITE) }
+            }
           }
           private fun showTop() {
             val hide = prefs.getBoolean("hide", false)
@@ -329,42 +399,79 @@ jobs:
             })
             toggle("Озвучивать перевод", "speak", true)
             toggle("Режим разработчика", "dev", false)
-            val rate = TextView(this).apply { text = "Темп речи: ${prefs.getInt("rate", 100)}%" }
-            v.addView(rate)
-            v.addView(SeekBar(this).apply {
-              max = 100; progress = prefs.getInt("rate", 100) - 50; setPadding(32, 24, 32, 24)
-              setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(b: SeekBar, p: Int, user: Boolean) { prefs.edit().putInt("rate", p + 50).apply(); rate.text = "Темп речи: ${p + 50}%" }
-                override fun onStartTrackingTouch(b: SeekBar) {}
-                override fun onStopTrackingTouch(b: SeekBar) {}
+            listOf("ru" to "Темп, русский", "sr" to "Темп, сербский").forEach { (l, t) ->
+              val start = prefs.getInt("rate_$l", prefs.getInt("rate", 100))
+              val rate = TextView(this).apply { text = "$t: $start%" }
+              v.addView(rate)
+              v.addView(SeekBar(this).apply {
+                max = 100; progress = start - 50; setPadding(32, 24, 32, 24)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                  override fun onProgressChanged(b: SeekBar, p: Int, user: Boolean) { prefs.edit().putInt("rate_$l", p + 50).apply(); rate.text = "$t: ${p + 50}%" }
+                  override fun onStartTrackingTouch(b: SeekBar) {}
+                  override fun onStopTrackingTouch(b: SeekBar) {}
+                })
               })
-            })
+            }
             listOf("ru" to "Голос: русский", "sr" to "Голос: сербский").forEach { (l, t) -> v.addView(Button(this).apply { text = t; setOnClickListener { chooseVoice(l) } }) }
             v.addView(Button(this).apply { text = "Цвет фона"; setOnClickListener { colorDialog("Цвет фона", "bg", Color.rgb(20, 22, 30)) } })
-                    v.addView(Button(this).apply { text = "Цвет кнопок"; setOnClickListener { colorDialog("Цвет кнопок", "btn", Color.rgb(90, 90, 92)) } })
+            v.addView(Button(this).apply { text = "Цвет кнопок"; setOnClickListener { colorDialog("Цвет кнопок", "btn", Color.rgb(90, 90, 92)) } })
             fun model(t: String, n: Int) = v.addView(Button(this).apply { text = t; setOnClickListener { if (!busy) pick(n) } })
             model("Выбрать модель Whisper (.bin)", 1)
-            model("Выбрать модель Gemma (.gguf)", 2)
-            AlertDialog.Builder(this).setTitle("Настройки").setView(ScrollView(this).apply { addView(v) }).setPositiveButton("Готово", null).show()
+            model("Модель перевода: быстрая (.gguf)", 2)
+            model("Модель перевода: точная (.gguf)", 3)
+            settingsView = v
+            tint(v, prefs.getInt("btn", Color.rgb(90, 90, 92)))
+            val d = AlertDialog.Builder(this).setTitle("Настройки").setView(ScrollView(this).apply { addView(v) }).setPositiveButton("Готово", null).show()
+            d.setOnDismissListener { settingsView = null }
+            style(d)
+          }
+          private fun prepare() {
+                    val old = File(filesDir, "gemma.gguf"); val big = File(filesDir, "gemma_big.gguf")
+            if (old.length() > 5_000_000_000L && !big.exists() && old.renameTo(big)) prefs.edit().putBoolean("big", true).putString("name_big", prefs.getString("name_fast", null)).remove("name_fast").apply()
+            modeButton.text = if (accurate) "Точно" else "Быстро"
+          }
+          private fun idle() {
+            prepare(); ready = false
+            out.text = "Нажмите «Загрузить модели»"; loadButton.text = "⏻ Загрузить модели"; paint()
           }
           private fun init() {
-            if (!wf.exists() || !lf.exists()) { out.text = "Выберите обе модели в настройках"; return }
-            busy = true; ready = false; out.text = "Загружаю модели…"
-            thread { val ok = load(wf.path, lf.path); runOnUiThread { busy = false; ready = ok; out.text = if (ok) "Готово" else "Модели не загрузились" } }
+            prepare()
+            if (!wf.exists() || !lf.exists()) { ready = false; out.text = "Выберите в настройках модель Whisper и модель для режима «${modeButton.text}»"; loadButton.text = "⏻ Загрузить модели"; paint(); return }
+            busy = true; ready = false; out.text = "Загружаю модели…"; loadButton.text = "Загружаю…"; paint()
+            thread { val ok = load(wf.path, lf.path); runOnUiThread { busy = false; ready = ok; out.text = if (ok) "Готово" else "Модели не загрузились"; loadButton.text = if (ok) "⏏ Выгрузить модели" else "⏻ Загрузить модели"; paint() } }
+          }
+          private fun unload() {
+            stopSpeech()
+            busy = true; ready = false; out.text = "Выгружаю…"; loadButton.text = "Выгружаю…"; paint()
+            thread {
+              reset()
+              synchronized(lock) { piper?.release(); piper = null }
+              runOnUiThread { busy = false; idle(); out.text = "Модели выгружены" }
+            }
+          }
+          private fun switchMode() {
+            if (busy || rec) return
+            prefs.edit().putBoolean("big", !accurate).apply()
+            val was = ready
+            busy = true; ready = false; out.text = "Переключаю…"
+            thread { reset(); runOnUiThread { busy = false; if (was) init() else idle() } }
           }
           private fun pick(n: Int) = startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), n)
           override fun onActivityResult(n: Int, r: Int, d: Intent?) {
             val uri = d?.data ?: return
             if (busy) return
+            val was = ready
             busy = true; out.text = "Копирую модель…"
             thread {
               val ok = runCatching {
+                val name = contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
                 val tmp = File(filesDir, "tmp$n")
                 contentResolver.openInputStream(uri)!!.use { i -> tmp.outputStream().use { i.copyTo(it, 1 shl 20) } }
-                check(tmp.renameTo(if (n == 1) wf else lf))
+                check(tmp.renameTo(File(filesDir, if (n == 1) "whisper.bin" else if (n == 3) "gemma_big.gguf" else "gemma.gguf")))
+                prefs.edit().putString(if (n == 1) "name_whisper" else if (n == 3) "name_big" else "name_fast", name).apply()
                 reset()
               }.isSuccess
-              runOnUiThread { busy = false; if (ok) init() else out.text = "Ошибка копирования" }
+              runOnUiThread { busy = false; if (!ok) out.text = "Ошибка копирования" else if (was) init() else idle() }
             }
           }
           private fun speak(t: String, toRu: Boolean, force: Boolean = false) {
@@ -378,12 +485,13 @@ jobs:
             val voice = list.firstOrNull { it.name == prefs.getString("voice_$lang", null) } ?: list.firstOrNull()
             if (voice == null) { Toast.makeText(this, "Нет офлайн-голоса: " + Locale(lang).displayLanguage, Toast.LENGTH_LONG).show(); return }
             tts.setVoice(voice)
-            tts.setSpeechRate(prefs.getInt("rate", 100) / 100f)
+            tts.setSpeechRate(prefs.getInt("rate_$lang", prefs.getInt("rate", 100)) / 100f)
             tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "p")
           }
           private fun talk(b: Button, sr: Boolean) {
             if (rec) { rec = false; return }
-            if (!ready || busy) return
+            if (!ready) { if (!busy) out.text = "Сначала нажмите «Загрузить модели»"; return }
+            if (busy) return
             if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != 0) { out.text = "Разрешите доступ к микрофону"; return }
             stopSpeech(); busy = true; rec = true
             val label = b.text; b.text = "■ Стоп"; out.text = "Слушаю…"
@@ -408,7 +516,8 @@ jobs:
             }
           }
           private fun type() {
-            if (!ready || busy || rec) return
+            if (!ready) { if (!busy) out.text = "Сначала нажмите «Загрузить модели»"; return }
+            if (busy || rec) return
             val e = EditText(this).apply { hint = "Введите текст"; minLines = 3 }
             fun go(sr: Boolean) {
               val q = e.text.toString().trim()
@@ -424,7 +533,7 @@ jobs:
             }
             AlertDialog.Builder(this).setTitle("Перевод текста").setView(e)
               .setPositiveButton("Русский → српски") { _, _ -> go(false) }
-              .setNegativeButton("Српски → русский") { _, _ -> go(true) }.show()
+              .setNegativeButton("Српски → русский") { _, _ -> go(true) }.show().also { style(it) }
           }
           private fun voices(lang: String) = tts.voices.orEmpty().filter { it.locale.language == lang && !it.isNetworkConnectionRequired && TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in it.features }.sortedBy { it.name }
           private fun chooseVoice(lang: String) {
