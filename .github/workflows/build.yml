@@ -30,7 +30,7 @@ jobs:
           compileSdk 35
           ndkVersion '27.2.12479018'
           defaultConfig {
-            applicationId 'rs.prevod'; minSdk 29; targetSdk 35; versionCode 1; versionName '1'
+            applicationId 'rs.prevod'; minSdk 29; targetSdk 35; versionCode 2; versionName '2'
             ndk { abiFilters 'arm64-v8a' }
             externalNativeBuild { cmake {
               arguments '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_STL=c++_shared'
@@ -45,12 +45,21 @@ jobs:
         cat > app/src/main/AndroidManifest.xml <<'EOF'
         <manifest xmlns:android="http://schemas.android.com/apk/res/android">
           <uses-permission android:name="android.permission.RECORD_AUDIO"/>
-          <application android:label="Prevod" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+          <queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>
+          <application android:label="Prevod" android:icon="@drawable/icon" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
             <activity android:name=".Main" android:exported="true" android:configChanges="orientation|screenSize|uiMode">
               <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
             </activity>
           </application>
         </manifest>
+        EOF
+        mkdir -p app/src/main/res/drawable
+        cat > app/src/main/res/drawable/icon.xml <<'EOF'
+        <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+          <path android:fillColor="#1F3A93" android:pathData="M0,0h108v108h-108z"/>
+          <path android:fillColor="#FFFFFF" android:pathData="M20,24h46v32h-30l-10,10v-10h-6z"/>
+          <path android:fillColor="#FF8A3D" android:pathData="M46,50h42v30h-6v10l-10,-10h-26z"/>
+        </vector>
         EOF
         cat > app/src/main/cpp/CMakeLists.txt <<'EOF'
         cmake_minimum_required(VERSION 3.22)
@@ -90,6 +99,12 @@ jobs:
           std::vector<llama_token> t(s.size() + 8);
           int n = llama_tokenize(v, s.data(), s.size(), t.data(), t.size(), true, true);
           t.resize(n < 0 ? 0 : n); return t;
+        }
+        extern "C" JNIEXPORT void JNICALL Java_rs_prevod_Main_reset(JNIEnv *, jobject) {
+          if (c) llama_free(c);
+          if (m) llama_model_free(m);
+          if (w) whisper_free(w);
+          c = nullptr; m = nullptr; w = nullptr;
         }
         extern "C" JNIEXPORT jboolean JNICALL Java_rs_prevod_Main_load(JNIEnv *e, jobject, jstring a, jstring b) {
           const char *wp = e->GetStringUTFChars(a, 0), *lp = e->GetStringUTFChars(b, 0);
@@ -147,9 +162,9 @@ jobs:
             } else out = "Слишком длинная фраза";
             llama_sampler_free(s);
           }
-          std::string r = src.empty() ? "Не расслышал" : src + "\n\n➜ " + out;
+          std::string r = src + "\001" + (src.empty() ? "Не расслышал" : out);
           auto ms = [](auto d) { return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(d).count()); };
-          r += "\n\nраспознавание " + ms(t1 - t0) + " мс, перевод " + ms(std::chrono::steady_clock::now() - t1) + " мс";
+          r += "\001распознавание " + ms(t1 - t0) + " мс, перевод " + ms(std::chrono::steady_clock::now() - t1) + " мс";
           auto res = e->NewByteArray(r.size());
           e->SetByteArrayRegion(res, 0, r.size(), (const jbyte *)r.data());
           return res;
@@ -157,67 +172,124 @@ jobs:
         EOF
         cat > app/src/main/java/rs/prevod/Main.kt <<'EOF'
         package rs.prevod
-        import android.app.Activity
+        import android.app.*
         import android.content.Intent
+        import android.graphics.Color
         import android.media.*
         import android.os.Bundle
+        import android.speech.tts.TextToSpeech
         import android.view.WindowManager
         import android.widget.*
         import java.io.File
+        import java.util.Locale
         import kotlin.concurrent.thread
-
+        
         class Main : Activity() {
           external fun load(w: String, l: String): Boolean
+          external fun reset()
           external fun run(pcm: FloatArray, sr: Boolean): ByteArray
+          private lateinit var box: LinearLayout
           private lateinit var out: TextView
+          private lateinit var info: TextView
+          private lateinit var tts: TextToSpeech
           private val buttons = mutableListOf<Button>()
+          private var ttsOk = false
           @Volatile private var rec = false
           private var ready = false
           private var busy = false
+          private var last = ""
+          private var timing = ""
+          private val prefs by lazy { getSharedPreferences("s", MODE_PRIVATE) }
           private val wf by lazy { File(filesDir, "whisper.bin") }
           private val lf by lazy { File(filesDir, "gemma.gguf") }
-
+        
           override fun onCreate(s: Bundle?) {
             super.onCreate(s)
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             System.loadLibrary("prevod")
-            val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; fitsSystemWindows = true; setPadding(32, 120, 32, 64) }
+            tts = TextToSpeech(this) { ttsOk = it == TextToSpeech.SUCCESS }
+            box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 120, 32, 64) }
             fun button(t: String, f: (Button) -> Unit) = Button(this).apply { text = t; textSize = 22f; setOnClickListener { f(this) }; box.addView(this) }
-            button("1. Модель Whisper (.bin)") { pick(1) }
-            button("2. Модель Gemma (.gguf)") { pick(2) }
+            button("⚙ Настройки") { settings() }.textSize = 16f
             buttons += button("Говорим по-сербски") { talk(it, true) }
             buttons += button("Говорю по-русски") { talk(it, false) }
-            out = TextView(this).apply { textSize = 26f }
-            box.addView(ScrollView(this).apply { addView(out) })
+            out = TextView(this).apply { textSize = 34f; setPadding(0, 32, 0, 0) }
+            info = TextView(this).apply { textSize = 15f; setPadding(0, 32, 0, 0) }
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(out); addView(info) }
+            box.addView(ScrollView(this).apply { addView(col) })
             setContentView(box)
+            paint()
             requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 0)
             init()
           }
+          override fun onDestroy() { tts.shutdown(); super.onDestroy() }
+          private fun paint() {
+            val bg = prefs.getInt("bg", Color.rgb(20, 22, 30))
+            val fg = if (Color.luminance(bg) > 0.35f) Color.BLACK else Color.WHITE
+            box.setBackgroundColor(bg); out.setTextColor(fg); info.setTextColor(fg)
+            info.text = if (prefs.getBoolean("dev", false)) "$last\n$timing" else ""
+          }
+          private fun settings() {
+            val v = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 24, 48, 24) }
+            fun toggle(t: String, key: String, def: Boolean) = v.addView(Switch(this).apply {
+              text = t; textSize = 18f; isChecked = prefs.getBoolean(key, def); setPadding(0, 16, 0, 16)
+              setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(key, on).apply(); paint() }
+            })
+            toggle("Озвучивать перевод", "speak", true)
+            toggle("Режим разработчика", "dev", false)
+            v.addView(TextView(this).apply { text = "Цвет фона (красный, зелёный, синий)" })
+            val c = prefs.getInt("bg", Color.rgb(20, 22, 30))
+            val preview = TextView(this).apply { setHeight(80); setBackgroundColor(c) }
+            val bars = listOf(Color.red(c), Color.green(c), Color.blue(c)).map { x -> SeekBar(this).apply { max = 255; progress = x; setPadding(32, 24, 32, 24) } }
+            val change = object : SeekBar.OnSeekBarChangeListener {
+              override fun onProgressChanged(b: SeekBar, p: Int, user: Boolean) {
+                val n = Color.rgb(bars[0].progress, bars[1].progress, bars[2].progress)
+                preview.setBackgroundColor(n); prefs.edit().putInt("bg", n).apply(); paint()
+              }
+              override fun onStartTrackingTouch(b: SeekBar) {}
+              override fun onStopTrackingTouch(b: SeekBar) {}
+            }
+            bars.forEach { it.setOnSeekBarChangeListener(change); v.addView(it) }
+            v.addView(preview)
+            fun model(t: String, n: Int) = v.addView(Button(this).apply { text = t; setOnClickListener { if (!busy) pick(n) } })
+            model("Выбрать модель Whisper (.bin)", 1)
+            model("Выбрать модель Gemma (.gguf)", 2)
+            AlertDialog.Builder(this).setTitle("Настройки").setView(ScrollView(this).apply { addView(v) }).setPositiveButton("Готово", null).show()
+          }
           private fun init() {
-            if (!wf.exists() || !lf.exists()) { out.text = "Выберите обе модели"; return }
-            out.text = "Загружаю модели…"
-            thread { val ok = load(wf.path, lf.path); runOnUiThread { ready = ok; out.text = if (ok) "Готово" else "Модели не загрузились" } }
+            if (!wf.exists() || !lf.exists()) { out.text = "Выберите обе модели в настройках"; return }
+            busy = true; ready = false; out.text = "Загружаю модели…"
+            thread { val ok = load(wf.path, lf.path); runOnUiThread { busy = false; ready = ok; out.text = if (ok) "Готово" else "Модели не загрузились" } }
           }
           private fun pick(n: Int) = startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), n)
           override fun onActivityResult(n: Int, r: Int, d: Intent?) {
             val uri = d?.data ?: return
-            val dst = if (n == 1) wf else lf
-            out.text = "Копирую модель…"
+            if (busy) return
+            busy = true; out.text = "Копирую модель…"
             thread {
               val ok = runCatching {
                 val tmp = File(filesDir, "tmp$n")
                 contentResolver.openInputStream(uri)!!.use { i -> tmp.outputStream().use { i.copyTo(it, 1 shl 20) } }
-                check(tmp.renameTo(dst))
+                check(tmp.renameTo(if (n == 1) wf else lf))
+                reset()
               }.isSuccess
-              runOnUiThread { if (ok) init() else out.text = "Ошибка копирования" }
+              runOnUiThread { busy = false; if (ok) init() else out.text = "Ошибка копирования" }
             }
+          }
+          private fun speak(t: String, toRu: Boolean) {
+            if (!ttsOk || !prefs.getBoolean("speak", true)) return
+            val lang = if (toRu) "ru" else "sr"
+            val voice = tts.voices?.firstOrNull { it.locale.language == lang && !it.isNetworkConnectionRequired && TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in it.features }
+            if (voice == null) { Toast.makeText(this, "Нет офлайн-голоса: " + Locale(lang).displayLanguage, Toast.LENGTH_LONG).show(); return }
+            tts.setVoice(voice)
+            tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "p")
           }
           private fun talk(b: Button, sr: Boolean) {
             if (rec) { rec = false; return }
             if (!ready || busy) return
             if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != 0) { out.text = "Разрешите доступ к микрофону"; return }
-            busy = true; rec = true
-            val label = b.text; b.text = "■ Стоп"
+            tts.stop(); busy = true; rec = true
+            val label = b.text; b.text = "■ Стоп"; out.text = "Слушаю…"
             thread {
               val a = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT, 128000)
               val all = FloatArray(16000 * 28); var n = 0
@@ -225,10 +297,11 @@ jobs:
               while (rec && n < all.size) { val k = a.read(all, n, minOf(1600, all.size - n), AudioRecord.READ_BLOCKING); if (k <= 0) break; n += k }
               rec = false; a.stop(); a.release()
               runOnUiThread { b.text = label; out.text = "Перевожу…" }
-              val t0 = System.currentTimeMillis()
-              val res = String(run(all.copyOf(maxOf(n, 17600)), sr))
-              val sec = (System.currentTimeMillis() - t0) / 1000.0
-              runOnUiThread { out.text = "$res\n\n($sec с)"; busy = false }
+              val res = String(run(all.copyOf(maxOf(n, 17600)), sr)).split('\u0001')
+              runOnUiThread {
+                busy = false; last = res[0]; out.text = res[1]; timing = res.getOrElse(2) { "" }; paint()
+                if (last.isNotEmpty()) speak(res[1], sr)
+              }
             }
           }
         }
