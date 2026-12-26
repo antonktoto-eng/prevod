@@ -343,5 +343,24 @@ jobs:
             AlertDialog.Builder(this).setTitle("Перевод текста").setView(e)
               .setPositiveButton("Русский → српски") { _, _ -> go(false) }
               .setNegativeButton("Српски → русский") { _, _ -> go(true) }.show()
+                  }
+          private fun voices(lang: String) = tts.voices.orEmpty().filter { it.locale.language == lang && !it.isNetworkConnectionRequired && TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in it.features }.sortedBy { it.name }
+          private fun chooseVoice(lang: String) {
+            val list = voices(lang)
+            if (list.isEmpty()) { Toast.makeText(this, "Нет офлайн-голосов", Toast.LENGTH_LONG).show(); return }
+            AlertDialog.Builder(this).setTitle("Голос").setItems(Array(list.size) { "Голос ${it + 1} (${list[it].name})" }) { _, i ->
+              prefs.edit().putString("voice_$lang", list[i].name).apply()
+              speak(if (lang == "ru") "Здравствуйте, это мой голос." else "Добар дан, ово је мој глас.", lang == "ru", true)
+            }.show()
           }
-          private fun voices(lang: String) = tts.voices.orEmpty().filter { it.locale.language == lang && !it.isNetworkConnectionRequired && TextToSpeech.Engine.KEY_FEATURE_NOT_INST
+        }
+        EOF
+    - uses: actions/setup-java@v4
+      with: { distribution: temurin, java-version: 17 }
+    - uses: gradle/actions/setup-gradle@v4
+      with: { gradle-version: '8.9' }
+    - uses: actions/cache@v4
+      with: { path: ~/.android/debug.keystore, key: debug-key }
+    - run: gradle assembleDebug --stacktrace
+    - uses: actions/upload-artifact@v4
+      with: { name: prevod-apk, path: app/build/outputs/apk/debug/app-debug.apk }
